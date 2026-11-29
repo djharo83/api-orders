@@ -34,3 +34,5 @@
 - El estándar oficial en Spring Framework y Spring Boot para mensajes de error en 
 - APIs REST es RFC 9457 (Problem Details), implementado mediante la clase 
 - ProblemDetail y la interfaz ErrorResponse
+## 8. Guardar token en store
+git config --global credential.helper store
