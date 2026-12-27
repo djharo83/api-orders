@@ -47,7 +47,7 @@
 
 ## Pruebas
 
-- Las clases `ProductControllerTest` y `ProductServiceImplTest` están completas solo como código comentado y no forman parte de la suite ejecutable actual.
+- Las clases `OrderControllerTest` y `ProductServiceImplTest` están completas solo como código comentado y no forman parte de la suite ejecutable actual.
 - Las dependencias de test incluyen JUnit/Mockito, MockMvc y JsonPath; al reactivar o añadir pruebas seguir las clases comentadas y mockear `OrderService` o `OrderEntityRepository`/`OrderMapper` según la capa.
 - Antes de cerrar cambios de integración, verificar también el servicio remoto en `http://localhost:9090/api/productos` y el comportamiento de stock, además de `./mvnw test`.
 
