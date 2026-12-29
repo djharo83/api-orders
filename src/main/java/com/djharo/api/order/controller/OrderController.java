@@ -45,10 +45,12 @@ public class OrderController {
 
     // 3. CREAR UN NUEVO PEDIDO (POST)
     @PostMapping
-    @Operation(summary = "Registrar un nuevo pedido", description = "Crea un pedido en la base de datos. La fecha de creación se genera automáticamente.")
+    @Operation(summary = "Registrar un nuevo pedido", description = "Crea un pedido en la base de datos y descuenta el stock en el microservicio de productos.")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "201", description = "Pedido creado de forma exitosa"),
-            @ApiResponse(responseCode = "400", description = "Datos de entrada inválidos o faltantes")
+            @ApiResponse(responseCode = "400", description = "Datos de entrada inválidos o faltantes"),
+            @ApiResponse(responseCode = "409", description = "Stock insuficiente para realizar el pedido"),
+            @ApiResponse(responseCode = "500", description = "Error interno al guardar el pedido (stock restaurado)")
     })
     public ResponseEntity<OrderDto> saveOrder(@Valid @RequestBody OrderDto orderDto) {
         return ResponseEntity.status(HttpStatus.CREATED).body(orderService.saveOrder(orderDto));
@@ -56,11 +58,13 @@ public class OrderController {
 
     // 4. ACTUALIZAR UN PEDIDO EXISTENTE (PUT)
     @PutMapping("/{id}")
-    @Operation(summary = "Actualizar un pedido", description = "Modifica los datos de un pedido existente localizándolo mediante su ID. La fecha de actualización cambia automáticamente.")
+    @Operation(summary = "Actualizar un pedido", description = "Modifica la cantidad de un pedido existente y ajusta la diferencia de stock. No permite cambiar el producto.")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Pedido actualizado con éxito"),
-            @ApiResponse(responseCode = "400", description = "Datos provistos erróneos"),
-            @ApiResponse(responseCode = "404", description = "No se encontró ningún pedido con el ID indicado")
+            @ApiResponse(responseCode = "400", description = "Datos erróneos o intento de cambiar el producto del pedido"),
+            @ApiResponse(responseCode = "404", description = "No se encontró ningún pedido con el ID indicado"),
+            @ApiResponse(responseCode = "409", description = "Stock insuficiente para ampliar el pedido"),
+            @ApiResponse(responseCode = "500", description = "Error interno al modificar el pedido (stock restaurado)")
     })
     public ResponseEntity<OrderDto> updateOrder(@PathVariable Integer id, @Valid @RequestBody OrderDto updateOrderDto) {
         return orderService.updateOrder(id, updateOrderDto)
@@ -70,13 +74,14 @@ public class OrderController {
 
     // 5. ELIMINAR UN PEDIDO (DELETE)
     @DeleteMapping("/{id}")
-    @Operation(summary = "Eliminar un pedido por ID", description = "Borra físicamente un pedido del inventario usando su ID único.")
+    @Operation(summary = "Eliminar un pedido por ID", description = "Elimina un pedido por su ID y devuelve las unidades al inventario de productos.")
     @ApiResponses(value = {
-            @ApiResponse(responseCode = "204", description = "Pedido eliminado con éxito (sin contenido en la respuesta)"),
-            @ApiResponse(responseCode = "404", description = "El ID proporcionado no coincide con ningún pedido")
+            @ApiResponse(responseCode = "204", description = "Pedido eliminado y stock devuelto con éxito"),
+            @ApiResponse(responseCode = "404", description = "El ID proporcionado no coincide con ningún pedido"),
+            @ApiResponse(responseCode = "500", description = "Error interno al eliminar el pedido")
     })
     public ResponseEntity<Void> deleteOrder(@PathVariable Integer id) {
-        if(orderService.deleteOrder(id)){
+        if (orderService.deleteOrder(id)) {
             return ResponseEntity.noContent().build();
         }
         return ResponseEntity.notFound().build();

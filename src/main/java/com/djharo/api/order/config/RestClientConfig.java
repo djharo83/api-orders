@@ -12,7 +12,7 @@ public class RestClientConfig {
     @Bean
     public RestClient productRestClient(RestClient.Builder builder) {
         return builder
-                .baseUrl("http://localhost:9090/api/productos") // Cambia por la URL de tu api-productos
+                .baseUrl("http://localhost:9090/api/products") // Cambia por la URL de tu api-productos
                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .build();
     }

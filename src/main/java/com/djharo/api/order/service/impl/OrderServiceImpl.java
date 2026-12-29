@@ -12,6 +12,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
@@ -21,60 +22,50 @@ import java.util.Optional;
 @Service
 @RequiredArgsConstructor
 @Slf4j
-@Transactional(readOnly = true)
 public class OrderServiceImpl implements OrderService {
 
     private final ProductRest productRest;
-
     private final OrderEntityRepository orderEntityRepository;
-
     private final OrderMapper orderMapper;
+    private final TransactionTemplate transactionTemplate; // Inyectado automáticamente por Spring Boot
 
     @Override
+    @Transactional(readOnly = true)
     public List<OrderDto> getAllOrders() {
-        List<OrderEntity> orderEntities = orderEntityRepository.findAll();
-        return orderMapper.toOrderDtoList(orderEntities);
+        return orderMapper.toOrderDtoList(orderEntityRepository.findAll());
     }
 
     @Override
+    @Transactional(readOnly = true)
     public Optional<OrderDto> getOrderById(Integer id) {
         return orderEntityRepository.findById(id)
                 .map(orderMapper::toOrderDto);
     }
 
     @Override
-    @Transactional
     public OrderDto saveOrder(OrderDto orderDto) {
 
-        //Solo para actulizar el stock de un producto cuando se hace un pedido
-        //También se podría manejar la actualización o cancelación de un pedido en updateOrder (por ejemplo, si cambian el estado a CANCELADO o modifican la cantidad del pedido)
-        //(Si Más adelante implementara la cancelación de un pedido en updateOrder, solo tendrás que llamar a productRest.actualizarStock(pedido.getProductoId(), pedido.getCantidad()) en positivo para devolver las unidades al inventario).
+        // 1. Validar disponibilidad en el microservicio de productos
+        ProductDto product = getExistingProductOrBadRequest(orderDto.getProductId());
 
-        ProductDto product = productRest.getProductById(orderDto.getProductId());
-
-        if(product.getStock() < orderDto.getCantidad()){
+        if (product.getStock() < orderDto.getCantidad()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Stock insuficiente");
         }
 
-        // 2. Descontar stock enviando la cantidad en NEGATIVO (-cantidad)
+        // 2. Descontar stock en el microservicio de productos
         productRest.updateStockProduct(orderDto.getProductId(), -orderDto.getCantidad());
 
         try {
-            // 3. Preparar y guardar el pedido
-            OrderEntity orderEntity = orderMapper.toOrderEntity(orderDto);
-            orderEntity.setPrecioTotal(product.getPrecio().multiply(BigDecimal.valueOf(orderDto.getCantidad())));
-
-            OrderEntity orderEntitySaved = orderEntityRepository.saveAndFlush(orderEntity); // saveAndFlush De esta forma se fuerza a que el INSERT se ejecute en SQL en esa misma línea; si falla por cualquier restricción de base de datos, saltará al catch inmediatamente y ejecutará tu compensación de stock sin fallos
-            return orderMapper.toOrderDto(orderEntitySaved);
-
-            //Al tener bases de datos distintas las transacciones actuan en cada uno de los micros por lo que si no falla en 2 en el micro de productos al actualizar el stock y si falla en 3 debo de dejar el stock como se encontraba inicialmente.
-        } catch (Exception e) {// Patron saga (Si en el paso 3 fallara la base de datos de pedidos después de haber descontado el stock, en sistemas productivos se envía una petición de compensación para dejar el stock como estaba inicialmente).
-            // 4. COMPENSACIÓN: Si falla el guardado en BD, devolvemos el stock en POSITIVO (+cantidad)
-            try {//Blindar la compensación (Saga)
-                productRest.updateStockProduct(orderDto.getProductId(), orderDto.getCantidad());
-            } catch (Exception exCompensacion) {
-                log.error("CRÍTICO: No se pudo restaurar el stock del producto " + orderDto.getProductId());
-            }
+            // 3. Guardar pedido con transacción programática (blinda el COMMIT)
+            return transactionTemplate.execute(status -> {
+                OrderEntity orderEntity = orderMapper.toOrderEntity(orderDto);
+                orderEntity.setPrecioTotal(product.getPrecio().multiply(BigDecimal.valueOf(orderDto.getCantidad())));
+                OrderEntity orderEntitySaved = orderEntityRepository.save(orderEntity);
+                return orderMapper.toOrderDto(orderEntitySaved);
+            });
+        } catch (Exception e) {
+            // 4. COMPENSACIÓN SAGA: si falla el save o el COMMIT, devolvemos el stock
+            compensateStock(orderDto.getProductId(), orderDto.getCantidad());
 
             throw new ResponseStatusException(
                     HttpStatus.INTERNAL_SERVER_ERROR,
@@ -83,38 +74,141 @@ public class OrderServiceImpl implements OrderService {
         }
     }
 
+    @Override
+    public Optional<OrderDto> updateOrder(Integer id, OrderDto orderDto) {
+        //Por sencillez y no es el objetivo de este proyecto solo se podria modificar el mismo producto del pedido y la cantidad. No se puede cambiar el producto de un pedido ya creado.
+        return orderEntityRepository.findById(id)
+                .map(orderFound -> {
+                    // 1. Bloquear cambio de producto
+                    if (!orderFound.getProductId().equals(orderDto.getProductId())) {
+                        throw new ResponseStatusException(
+                                HttpStatus.BAD_REQUEST,
+                                "No se permite cambiar el producto de un pedido existente"
+                        );
+                    }
+
+                    // 2. Calcular diferencia de stock y actualizar en microservicio de productos
+                    ProductDto product = getExistingProductOrBadRequest(orderFound.getProductId());
+                    int difference = orderDto.getCantidad() - orderFound.getCantidad();
+
+                    if (difference > 0) {
+                        if (product.getStock() < difference) {
+                            throw new ResponseStatusException(HttpStatus.CONFLICT, "Stock insuficiente para ampliar el pedido");
+                        }
+                        productRest.updateStockProduct(orderFound.getProductId(), -difference);
+                    } else if (difference < 0) {
+                        productRest.updateStockProduct(orderFound.getProductId(), -difference);
+                    }
+
+                    // 3. Actualizar pedido con transacción programática (blinda el COMMIT)
+                    try {
+                        return transactionTemplate.execute(status -> {
+                            orderFound.setPrecioTotal(product.getPrecio().multiply(BigDecimal.valueOf(orderDto.getCantidad())));
+                            orderMapper.updateEntityFromDto(orderDto, orderFound);
+                            OrderEntity orderEntityUpdated = orderEntityRepository.save(orderFound);
+                            return orderMapper.toOrderDto(orderEntityUpdated);
+                        });
+                    } catch (Exception e) {
+                        // 4. COMPENSACIÓN SAGA si falla el update o el COMMIT
+                        if (difference != 0) {
+                            compensateStock(orderFound.getProductId(), difference);
+                        }
+
+                        throw new ResponseStatusException(
+                                HttpStatus.INTERNAL_SERVER_ERROR,
+                                "Error al modificar el pedido. El stock ha sido restaurado.", e
+                        );
+                    }
+                });
+    }
+
+
     /*
-        Trampa sutil de Spring cuando mezclas @Transactional con try-catch:
-        • Cuando el método saveOrder tiene @Transactional, Spring no envía el INSERT definitivo (COMMIT) a MySQL hasta que el método termina por completo (justo al llegar al return).
-        • Si falla algo al guardar o al hacer el COMMIT en la base de datos, el catch (Exception e) capturará el error y ejecutará tu compensación (productRest.updateStockProduct(...)),
-          pero debes tener en cuenta que si la excepción ocurre fuera del try (al cerrarse la transacción de Spring), el catch interno no se enteraría.
+        ¿Por qué es clave el boolean stockRestored?
+
+        • Si el producto sí existía y se le sumó el stock (stockRestored = true), pero luego falla el DELETE en MySQL, la compensación vuelve a restar esas unidades.
+        • Si el producto ya había sido borrado (404), el log.warn deja constancia, permite limpiar el pedido huérfano en tu base de datos y, si fallara el DELETE, no intenta compensar un producto inexistente.
+        • Si el microservicio de productos está caído (503 o 502), relanza la excepción sin borrar el pedido para no perder la consistencia del inventario.
     */
 
     @Override
-    @Transactional
-    public Optional<OrderDto> updateOrder(Integer id, OrderDto orderDto) {
+    public boolean deleteOrder(Integer id) {
 
         return orderEntityRepository.findById(id)
                 .map(orderFound -> {
 
-                    // MapStruct hace todos los setters por mi en esta línea es necesario configurar política de control de nulos en el Mapper.
-                    // Para no machacar los valores encontrados en el repo a null si alguna propiedad del Dto no viene informada es decir a null
-                    orderMapper.updateEntityFromDto(orderDto, orderFound);
+                    boolean stockRestored = false;
 
-                    OrderEntity orderUpdate = orderEntityRepository.save(orderFound);
+                    // 1. Intentar actulizar el stock al microservicio de productos antes de borrar
+                    try {
+                        productRest.updateStockProduct(orderFound.getProductId(), orderFound.getCantidad());
+                        stockRestored = true;
+                    } catch (ResponseStatusException e) { // Captura la excepción lanzada por el microservicio de productos
+                        if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
+                            // El producto ya no existe en catálogo: registramos aviso y permitimos borrar el pedido
+                            log.warn("No se devolvió stock al eliminar el pedido {} porque el producto {} ya no existe",
+                                    id, orderFound.getProductId());
+                        } else {
+                            // Si el microservicio está caído (503) o falla (502), abortamos el borrado
+                            throw e;
+                        }
+                    }
 
-                    return orderMapper.toOrderDto(orderUpdate);
-                });
+                    // 2. Eliminar el pedido en BD con transacción programática (blinda el COMMIT)
+                    try {
+                        transactionTemplate.executeWithoutResult(status ->
+                                orderEntityRepository.delete(orderFound)
+                        );
+                        return true;
+                    } catch (Exception e) {
+                        // 3. COMPENSACIÓN SAGA: solo revertimos stock si realmente llegamos a devolverlo en el paso 1
+                        if (stockRestored) {
+                            compensateStock(orderFound.getProductId(), -orderFound.getCantidad());
+                        }
+
+                        throw new ResponseStatusException(
+                                HttpStatus.INTERNAL_SERVER_ERROR,
+                                "Error al eliminar el pedido. El stock ha sido revertido.", e
+                        );
+                    }
+                })
+                .orElse(false);
     }
 
-    @Override
-    @Transactional//No sería necesario al realizar el existsById antes del delete.
-    public boolean deleteOrder(Integer id) {
-        if (orderEntityRepository.existsById(id)) {
-            orderEntityRepository.deleteById(id);
-            return true;
+    /*
+
+    Conflicto semántico en saveOrder y updateOrder: ¿404 Not Found o 400 Bad Request?
+
+    Detalle interesante de diseño REST:
+    • Cuando se hace GET /orders/99, que devuelva 404 Not Found significa "el pedido 99 no existe".
+    • Pero cuando se hace POST /orders enviando en el JSON {"productId": 99, "cantidad": 2}, el recurso /orders sí existe; lo que es inválido es un dato dentro del cuerpo de la petición (productId: 99 no existe). Si se devuelve 404, el cliente de tu API puede pensar que la URL /orders está mal escrita.
+    • Buena práctica: En ProductRestImpl siguo lanzando 404 Not Found, pero en OrderServiceImpl (al crear o actualizar un pedido) capturo ese 404 y decido si lo dejo pasar como 404 con un mensaje muy claro ("El producto con ID X no existe") o lo traduzco a 400 Bad Request / 422 Unprocessable Entity.
+    *  En este caso he decidido traducirlo a 400 Bad Request porque el recurso /orders sí existe, lo que es inválido es un dato dentro del cuerpo de la petición (productId: 99 no existe).
+
+    */
+
+    private ProductDto getExistingProductOrBadRequest(Integer productId) {
+        try {
+            return productRest.getProductById(productId);
+        } catch (ResponseStatusException e) {
+            if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "No se puede procesar el pedido: el producto con ID " + productId + " no existe",
+                        e
+                );
+            }
+            throw e; // Si es 502 Bad Gateway o 503 Service Unavailable, lo deja pasar tal cual
         }
-        return false;
+    }
+
+
+    private void compensateStock(Integer productId, int quantityAdjustment) {
+        try {
+            productRest.updateStockProduct(productId, quantityAdjustment);
+        } catch (Exception exCompensacion) {
+            log.error("CRÍTICO: No se pudo compensar el stock del producto {} con ajuste {}",
+                    productId, quantityAdjustment, exCompensacion);
+        }
     }
 }
-

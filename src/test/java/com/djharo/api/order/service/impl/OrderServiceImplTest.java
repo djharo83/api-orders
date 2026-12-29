@@ -16,11 +16,15 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -40,6 +44,9 @@ class OrderServiceImplTest {
     @Mock
     private ProductRest productRest;
 
+    @Mock
+    private TransactionTemplate transactionTemplate;
+
     @InjectMocks
     private OrderServiceImpl orderService;
 
@@ -49,6 +56,15 @@ class OrderServiceImplTest {
 
     @BeforeEach
     void setUp() {
+        lenient().when(transactionTemplate.execute(any())).thenAnswer(invocation ->
+                ((TransactionCallback<?>) invocation.getArgument(0))
+                        .doInTransaction(mock(TransactionStatus.class)));
+        lenient().doAnswer(invocation -> {
+            ((Consumer<TransactionStatus>) invocation.getArgument(0))
+                    .accept(mock(TransactionStatus.class));
+            return null;
+        }).when(transactionTemplate).executeWithoutResult(any());
+
         entity = new OrderEntity();
         entity.setId(1);
         entity.setProductId(10);
@@ -112,7 +128,7 @@ class OrderServiceImplTest {
     void saveOrder_WhenStockIsEnough_ShouldSaveAndReturnDto() {
         when(productRest.getProductById(10)).thenReturn(productDto);
         when(orderMapper.toOrderEntity(dto)).thenReturn(entity);
-        when(orderEntityRepository.saveAndFlush(entity)).thenReturn(entity);
+        when(orderEntityRepository.save(entity)).thenReturn(entity);
         when(orderMapper.toOrderDto(entity)).thenReturn(dto);
 
         OrderDto result = orderService.saveOrder(dto);
@@ -120,7 +136,7 @@ class OrderServiceImplTest {
         assertNotNull(result);
         assertEquals(new BigDecimal("199.98"), entity.getPrecioTotal());
         verify(productRest).updateStockProduct(10, -2);
-        verify(orderEntityRepository).saveAndFlush(entity);
+        verify(orderEntityRepository).save(entity);
     }
 
     @Test
@@ -135,7 +151,7 @@ class OrderServiceImplTest {
 
         assertEquals(HttpStatus.CONFLICT, exception.getStatusCode());
         verify(productRest, never()).updateStockProduct(anyInt(), anyInt());
-        verify(orderEntityRepository, never()).saveAndFlush(any(OrderEntity.class));
+        verify(orderEntityRepository, never()).save(any(OrderEntity.class));
     }
 
     @Test
@@ -143,7 +159,7 @@ class OrderServiceImplTest {
     void saveOrder_WhenSaveFails_ShouldRestoreStock() {
         when(productRest.getProductById(10)).thenReturn(productDto);
         when(orderMapper.toOrderEntity(dto)).thenReturn(entity);
-        when(orderEntityRepository.saveAndFlush(entity)).thenThrow(new RuntimeException("DB error"));
+        when(orderEntityRepository.save(entity)).thenThrow(new RuntimeException("DB error"));
 
         ResponseStatusException exception = assertThrows(
                 ResponseStatusException.class,
@@ -159,7 +175,7 @@ class OrderServiceImplTest {
     void saveOrder_WhenSaveAndCompensationFail_ShouldThrowInternalServerError() {
         when(productRest.getProductById(10)).thenReturn(productDto);
         when(orderMapper.toOrderEntity(dto)).thenReturn(entity);
-        when(orderEntityRepository.saveAndFlush(entity)).thenThrow(new RuntimeException("DB error"));
+        when(orderEntityRepository.save(entity)).thenThrow(new RuntimeException("DB error"));
         doAnswer(invocation -> {
             Integer quantity = invocation.getArgument(1);
             if (Integer.valueOf(2).equals(quantity)) {
@@ -181,14 +197,62 @@ class OrderServiceImplTest {
     @DisplayName("Debe actualizar y retornar el pedido existente")
     void updateOrder_WhenExists_ShouldReturnUpdatedDto() {
         when(orderEntityRepository.findById(1)).thenReturn(Optional.of(entity));
+        when(productRest.getProductById(10)).thenReturn(productDto);
         when(orderEntityRepository.save(entity)).thenReturn(entity);
         when(orderMapper.toOrderDto(entity)).thenReturn(dto);
 
         Optional<OrderDto> result = orderService.updateOrder(1, dto);
 
         assertTrue(result.isPresent());
+        assertEquals(new BigDecimal("199.98"), entity.getPrecioTotal());
+        verify(productRest, never()).updateStockProduct(anyInt(), anyInt());
         verify(orderMapper).updateEntityFromDto(dto, entity);
         verify(orderEntityRepository).save(entity);
+    }
+
+    @Test
+    @DisplayName("Debe descontar el aumento de cantidad al actualizar el pedido")
+    void updateOrder_WhenQuantityIncreases_ShouldDecreaseStockDifference() {
+        dto.setCantidad(5);
+        when(orderEntityRepository.findById(1)).thenReturn(Optional.of(entity));
+        when(productRest.getProductById(10)).thenReturn(productDto);
+        when(orderEntityRepository.save(entity)).thenReturn(entity);
+        when(orderMapper.toOrderDto(entity)).thenReturn(dto);
+
+        orderService.updateOrder(1, dto);
+
+        verify(productRest).updateStockProduct(10, -3);
+    }
+
+    @Test
+    @DisplayName("Debe devolver el stock al reducir la cantidad del pedido")
+    void updateOrder_WhenQuantityDecreases_ShouldRestoreStockDifference() {
+        dto.setCantidad(1);
+        when(orderEntityRepository.findById(1)).thenReturn(Optional.of(entity));
+        when(productRest.getProductById(10)).thenReturn(productDto);
+        when(orderEntityRepository.save(entity)).thenReturn(entity);
+        when(orderMapper.toOrderDto(entity)).thenReturn(dto);
+
+        orderService.updateOrder(1, dto);
+
+        verify(productRest).updateStockProduct(10, 1);
+    }
+
+    @Test
+    @DisplayName("Debe compensar el stock si falla la actualización del pedido")
+    void updateOrder_WhenSaveFails_ShouldRestoreStockDifference() {
+        dto.setCantidad(5);
+        when(orderEntityRepository.findById(1)).thenReturn(Optional.of(entity));
+        when(productRest.getProductById(10)).thenReturn(productDto);
+        when(orderEntityRepository.save(entity)).thenThrow(new RuntimeException("DB error"));
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> orderService.updateOrder(1, dto));
+
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, exception.getStatusCode());
+        verify(productRest).updateStockProduct(10, -3);
+        verify(productRest).updateStockProduct(10, 3);
     }
 
     @Test
@@ -206,22 +270,41 @@ class OrderServiceImplTest {
     @Test
     @DisplayName("Debe eliminar y retornar true si el pedido existe")
     void deleteOrder_WhenExists_ShouldReturnTrue() {
-        when(orderEntityRepository.existsById(1)).thenReturn(true);
+        when(orderEntityRepository.findById(1)).thenReturn(Optional.of(entity));
 
         boolean deleted = orderService.deleteOrder(1);
 
         assertTrue(deleted);
-        verify(orderEntityRepository).deleteById(1);
+        verify(productRest).updateStockProduct(10, 2);
+        verify(orderEntityRepository).delete(entity);
     }
 
     @Test
     @DisplayName("Debe retornar false y no eliminar si el pedido no existe")
     void deleteOrder_WhenNotExists_ShouldReturnFalse() {
-        when(orderEntityRepository.existsById(99)).thenReturn(false);
+        when(orderEntityRepository.findById(99)).thenReturn(Optional.empty());
 
         boolean deleted = orderService.deleteOrder(99);
 
         assertFalse(deleted);
-        verify(orderEntityRepository, never()).deleteById(anyInt());
+        verify(productRest, never()).updateStockProduct(anyInt(), anyInt());
+        verify(orderEntityRepository, never()).delete(any(OrderEntity.class));
+    }
+
+    @Test
+    @DisplayName("Debe compensar el stock si falla la eliminación del pedido")
+    void deleteOrder_WhenDeleteFails_ShouldRevertStockRestoration() {
+        when(orderEntityRepository.findById(1)).thenReturn(Optional.of(entity));
+        doAnswer(invocation -> {
+            throw new RuntimeException("DB error");
+        }).when(orderEntityRepository).delete(entity);
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> orderService.deleteOrder(1));
+
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, exception.getStatusCode());
+        verify(productRest).updateStockProduct(10, 2);
+        verify(productRest).updateStockProduct(10, -2);
     }
 }
