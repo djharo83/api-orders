@@ -7,7 +7,6 @@ import com.djharo.api.order.model.OrderDto;
 import com.djharo.api.order.model.ProductDto;
 import com.djharo.api.order.repository.OrderEntityRepository;
 import com.djharo.api.order.rest.ProductRest;
-import com.djharo.api.order.service.impl.OrderServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -27,10 +26,9 @@ import java.util.Optional;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
+import static org.mockito.Mockito.anyList;
 
 @ExtendWith(MockitoExtension.class)
 class OrderServiceImplTest {
