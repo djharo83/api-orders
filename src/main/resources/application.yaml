@@ -24,6 +24,12 @@ spring:
   web:
     error:
       include-message: always
+
+#Habilita el soporte de Problem Details para Spring MVC, lo que permite que las respuestas de error sigan el estándar  RFC 9457 (antes RFC 7807), proporcionando información estructurada sobre los errores en las respuestas HTTP.
+  mvc:
+    problemdetails:
+      enabled: true
+
 #Aísla la documentación: Le ordena a Springdoc que ignore por completo los paquetes internos de Spring Boot, evitando que endpoints genéricos del sistema o de manejo de errores (como la ruta /error) se filtren en la interfaz visual.
 springdoc:
   packages-to-scan: com.djharo.api.order.controller

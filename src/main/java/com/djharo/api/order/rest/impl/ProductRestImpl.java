@@ -1,5 +1,6 @@
 package com.djharo.api.order.rest.impl;
 
+import com.djharo.api.order.exception.custom.RemoteServiceUnavailableException;
 import com.djharo.api.order.model.ProductDto;
 import com.djharo.api.order.rest.ProductRest;
 import lombok.RequiredArgsConstructor;
@@ -54,10 +55,7 @@ public class ProductRestImpl implements ProductRest {
 
         } catch (ResourceAccessException e) {
             log.error("No se pudo conectar con el microservicio de productos al consultar el ID {}", productId, e);
-            throw new ResponseStatusException(
-                    HttpStatus.SERVICE_UNAVAILABLE,
-                    "El servicio de productos no está disponible en este momento", e
-            );
+            throw new RemoteServiceUnavailableException("El servicio de productos no está disponible en este momento", e);
         }
     }
 
@@ -98,12 +96,9 @@ public class ProductRestImpl implements ProductRest {
                     })
                     .toBodilessEntity();
 
-        } catch (ResourceAccessException e) {
-            log.error("No se pudo conectar con el microservicio de productos al actualizar stock del ID {}", productId, e);
-            throw new ResponseStatusException(
-                    HttpStatus.SERVICE_UNAVAILABLE,
-                    "El servicio de productos no está disponible en este momento", e
-            );
-        }
+        }catch (ResourceAccessException e) {
+                log.error("No se pudo conectar con el microservicio de productos al consultar el ID {}", productId, e);
+                throw new RemoteServiceUnavailableException("El servicio de productos no está disponible en este momento", e);
+            }
     }
 }

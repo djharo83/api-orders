@@ -1,6 +1,9 @@
 package com.djharo.api.order.service.impl;
 
 import com.djharo.api.order.entities.OrderEntity;
+import com.djharo.api.order.exception.custom.InsufficientStockException;
+import com.djharo.api.order.exception.custom.InvalidOrderModificationException;
+import com.djharo.api.order.exception.custom.ProductNotFoundException;
 import com.djharo.api.order.mapper.OrderMapper;
 import com.djharo.api.order.model.OrderDto;
 import com.djharo.api.order.model.ProductDto;
@@ -49,7 +52,7 @@ public class OrderServiceImpl implements OrderService {
         ProductDto product = getExistingProductOrBadRequest(orderDto.getProductId());
 
         if (product.getStock() < orderDto.getCantidad()) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Stock insuficiente");
+            throw new InsufficientStockException("Stock insuficiente para el producto " + orderDto.getProductId());
         }
 
         // 2. Descontar stock en el microservicio de productos
@@ -81,10 +84,7 @@ public class OrderServiceImpl implements OrderService {
                 .map(orderFound -> {
                     // 1. Bloquear cambio de producto
                     if (!orderFound.getProductId().equals(orderDto.getProductId())) {
-                        throw new ResponseStatusException(
-                                HttpStatus.BAD_REQUEST,
-                                "No se permite cambiar el producto de un pedido existente"
-                        );
+                        throw new InvalidOrderModificationException("No se permite cambiar el producto de un pedido existente");
                     }
 
                     // 2. Calcular diferencia de stock y actualizar en microservicio de productos
@@ -93,7 +93,7 @@ public class OrderServiceImpl implements OrderService {
 
                     if (difference > 0) {
                         if (product.getStock() < difference) {
-                            throw new ResponseStatusException(HttpStatus.CONFLICT, "Stock insuficiente para ampliar el pedido");
+                            throw new InsufficientStockException("Stock insuficiente para el producto " + orderDto.getProductId());
                         }
                         productRest.updateStockProduct(orderFound.getProductId(), -difference);
                     } else if (difference < 0) {
@@ -192,11 +192,8 @@ public class OrderServiceImpl implements OrderService {
             return productRest.getProductById(productId);
         } catch (ResponseStatusException e) {
             if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
-                throw new ResponseStatusException(
-                        HttpStatus.BAD_REQUEST,
-                        "No se puede procesar el pedido: el producto con ID " + productId + " no existe",
-                        e
-                );
+                throw new ProductNotFoundException(
+                        "No se puede procesar el pedido: el producto con ID " + productId + " no existe");
             }
             throw e; // Si es 502 Bad Gateway o 503 Service Unavailable, lo deja pasar tal cual
         }
