@@ -2,6 +2,7 @@ package com.djharo.api.order.service.impl;
 
 import com.djharo.api.order.entities.OrderEntity;
 import com.djharo.api.order.entities.enumerated.EstadoEnum;
+import com.djharo.api.order.exception.custom.InsufficientStockException;
 import com.djharo.api.order.mapper.OrderMapper;
 import com.djharo.api.order.model.OrderDto;
 import com.djharo.api.order.model.ProductDto;
@@ -143,11 +144,11 @@ class OrderServiceImplTest {
         productDto.setStock(1);
         when(productRest.getProductById(10)).thenReturn(productDto);
 
-        ResponseStatusException exception = assertThrows(
-                ResponseStatusException.class,
+        InsufficientStockException exception = assertThrows(
+                InsufficientStockException.class,
                 () -> orderService.saveOrder(dto));
 
-        assertEquals(HttpStatus.CONFLICT, exception.getStatusCode());
+        assertTrue(exception.getMessage().startsWith("Stock insuficiente"));
         verify(productRest, never()).updateStockProduct(anyInt(), anyInt());
         verify(orderEntityRepository, never()).save(any(OrderEntity.class));
     }
